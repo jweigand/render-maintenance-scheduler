@@ -1,0 +1,60 @@
+# yaml-language-server: $schema=https://render.com/schema/render.yaml.json
+#
+# Render maintenance scheduler: warns about, or moves, Render maintenance that
+# falls outside your maintenance window. See README.md.
+#
+# Values marked `sync: false` are asked for when you create the Blueprint, and
+# are then managed on the cron job's Environment page. Blueprint syncs don't
+# overwrite them.
+services:
+  - type: cron
+    name: maintenance-scheduler
+    runtime: python
+    plan: starter
+    # How often to check, as a cron expression in UTC. Default: every 8 hours
+    # (00:00, 08:00, 16:00 UTC). Examples: "0 */4 * * *" every 4 hours,
+    # "0 6 * * *" daily at 06:00 UTC.
+    schedule: "0 */8 * * *"
+    buildCommand: pip install -r requirements.txt
+    startCommand: python scheduler.py
+    envVars:
+      # Render API key. Read access is enough for notify mode; reschedule mode
+      # also needs Write.
+      - key: RENDER_API_KEY
+        sync: false
+      # When maintenance may run, for example "sat,sun 02:00-05:00".
+      # Separate several windows with ";". Empty: use maintenance.json
+      # (Sat and Sun 02:00-05:00, America/New_York).
+      - key: MAINTENANCE_WINDOW
+        sync: false
+      # IANA time zone for the window, for example "America/New_York".
+      # Empty: the zone from maintenance.json.
+      - key: MAINTENANCE_TIMEZONE
+        sync: false
+      # notify (default when empty): warn, change nothing.
+      # reschedule: move maintenance into your window and report the result.
+      - key: MODE
+        sync: false
+      # Optional Slack app. Set both to turn Slack on; leave both empty for off.
+      # Bot token (xoxb-...) of an app with the chat:write scope.
+      - key: SLACK_BOT_TOKEN
+        sync: false
+      # Channel ID (for example C0123456789). Add the app to the channel.
+      - key: SLACK_CHANNEL
+        sync: false
+      # Remembers which runs were posted to Slack, for threads and on_change.
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: maintenance-scheduler-state
+          property: connectionString
+      # More settings you can add on the Environment page: SLACK_NOTIFY
+      # (every_run or on_change), MAINTENANCE_CONFIG, VERIFY_SECONDS.
+
+  # Small store for Slack threads and on_change. Not needed without Slack.
+  # The free plan keeps data in memory only, so after a restart each open
+  # maintenance run starts a new Slack thread.
+  - type: keyvalue
+    name: maintenance-scheduler-state
+    plan: free
+    ipAllowList: [] # internal connections only

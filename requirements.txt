@@ -1,0 +1,4 @@
+# Time zone data for zoneinfo, in case the image has no system tz database.
+tzdata
+# Key Value client, used only when REDIS_URL is set (Slack de-duplication).
+redis>=5

@@ -1,0 +1,14 @@
+{
+  "default": {
+    "timezone": "America/New_York",
+    "windows": [
+      { "days": ["sat", "sun"], "start": "02:00", "end": "05:00" }
+    ]
+  },
+  "resources": {},
+  "excludeResourceIds": [],
+  "ownerIds": [],
+  "strategy": "earliest",
+  "minLeadMinutes": 60,
+  "horizonDays": 60
+}
