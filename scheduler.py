@@ -82,8 +82,7 @@ DASHBOARD = "https://dashboard.render.com"
 # Used when the API response has no dashboardUrl (Key Value responses have none).
 DASHBOARD_PATHS = {"dpg-": "/d/{}", "red-": "/r/{}"}
 # The only resources the job handles, by resourceId prefix -> (API path, kind
-# shown to people). Maintenance on services is skipped: reschedules on them
-# were accepted by the API but never took effect.
+# shown to people). Maintenance on other resource types is skipped.
 RESOURCE_KINDS = {
     "dpg-": ("/postgres/{}", "Postgres"),
     "red-": ("/key-value/{}", "Key Value"),
@@ -229,7 +228,7 @@ def run(api: RenderAPI, cfg: Config, now: datetime, mode: str = "notify", notifi
                     now_at = parse_ts(current.get("scheduledAt"))
                     outcome.status = "not_applied"
                     outcome.detail = (
-                        f"Render accepted the request to move it to {human(d.new_time, policy.tz)}, "
+                        f"Requested a move to {human(d.new_time, policy.tz)}, "
                         f"but it is still scheduled for {human(now_at, policy.tz)} "
                         f"(state: {current.get('state', 'unknown')})"
                     )

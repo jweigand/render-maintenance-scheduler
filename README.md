@@ -1,8 +1,6 @@
 # Render maintenance scheduler
 
-Keep Render maintenance on your Postgres databases and Key Value instances inside your own maintenance window. Render schedules this maintenance at times it picks. This cron job checks it every few hours and compares it with the window you set. Maintenance outside your window gets a warning in Slack, and the job can also move it into your window for you.
-
-The job handles Postgres and Key Value only. It skips maintenance on web services, workers, cron jobs and other services, because Render accepted reschedules for those but didn't apply them.
+Keep Render maintenance on your Postgres databases and Key Value instances inside your own maintenance window. Render schedules maintenance with a deadline, and you can move it to any time before that deadline. This cron job checks scheduled maintenance every few hours and compares it with the window you set. Maintenance outside your window gets a warning in Slack, and the job can also move it into your window for you.
 
 > [!NOTE]
 > This project is a reference implementation, provided as-is for learning and experimentation. It is not covered by Render's support services, uptime SLAs, or any other service level agreements.
@@ -263,7 +261,7 @@ If you deployed with the button, you can still use these options without forking
 | :warning: No maintenance window before the deadline | Amber | No window opens before the run's deadline, so it stays at Render's time. |
 | :white_check_mark: Maintenance moved into your window | Green | `reschedule` mode: the run was moved and Render shows the new time. |
 | :x: Could not reschedule maintenance | Red | `reschedule` mode: Render rejected the change. The message includes Render's error. |
-| :x: Reschedule did not take effect | Red | `reschedule` mode: Render accepted the change, but the time didn't change within `VERIFY_SECONDS`. |
+| :x: Reschedule did not take effect | Red | `reschedule` mode: the new time didn't show up within `VERIFY_SECONDS`. |
 | :calendar: Maintenance already in your window | Blue | A new run that needs nothing. Posted once. |
 
 Each message names the resource and its type, and links to it in the Dashboard. Times are shown in the window's time zone, with UTC below. The footer says whether the post is **New**, a **Reminder** or an **Update**, with the maintenance run ID.
@@ -338,7 +336,7 @@ Problems show up in the cron job's **Logs**. A run with a failed reschedule exit
 | `Slack post failed: channel_not_found` | `SLACK_CHANNEL` must be the channel ID (`C...`), not its name. For a private channel, add the app to it first. |
 | `Slack post failed: invalid_auth` or `not_authed` | `SLACK_BOT_TOKEN` is wrong or was revoked. Copy the token from **OAuth & Permissions** again. |
 | `Slack post failed: missing_scope` | Add `chat:write` to the app's bot scopes and reinstall it. |
-| `Reschedule NOT applied` | Render accepted the request but kept the old time. Some maintenance can't be moved. Try rescheduling it in the Dashboard to see whether Render allows it. |
+| `Reschedule NOT applied` | The scheduled time didn't change within `VERIFY_SECONDS`. Check the maintenance in the Dashboard and reschedule it there if needed. |
 
 A failed Slack post doesn't fail the job. The job tries the post again on the next run.
 
