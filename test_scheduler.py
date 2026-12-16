@@ -294,6 +294,92 @@ class MainTests(unittest.TestCase):
         self.assertIn("DRY_RUN is no longer used", "\n".join(logs.output))
 
 
+# Weekly window: Sunday 06:00-08:00 UTC. 2026-01-04 and 2026-01-11 are Sundays.
+SUNDAY_UTC = {"timezone": "UTC", "windows": [{"days": ["sun"], "start": "06:00", "end": "08:00"}]}
+GAP, BUFFER = timedelta(minutes=20), timedelta(minutes=30)
+
+
+class StaggerTests(unittest.TestCase):
+    now = utc(2026, 1, 2, 12, 0)  # Friday
+
+    def setUp(self):
+        self.policy = Policy.from_dict(SUNDAY_UTC)
+
+    def plan(self, runs, **kw):
+        from window import Item, plan
+        items = [Item(k, self.policy, at, by) for k, at, by in runs]
+        return plan(items, self.now, gap=kw.pop("gap", GAP), end_buffer=kw.pop("end_buffer", BUFFER), **kw)
+
+    def test_five_starts_per_window(self):
+        from window import slot_times
+        slots = slot_times(self.policy, utc(2026, 1, 4), utc(2026, 1, 5), GAP, BUFFER)
+        self.assertEqual(slots, [utc(2026, 1, 4, 6, m) if m < 60 else utc(2026, 1, 4, 7, m - 60)
+                                 for m in (0, 20, 40, 60, 80)])
+
+    def test_overflow_goes_to_next_window_by_deadline(self):
+        later = utc(2026, 1, 30)
+        runs = [(f"r{n}", utc(2026, 1, 6, 15, 0), later) for n in range(6)]
+        runs.append(("urgent", utc(2026, 1, 6, 15, 0), utc(2026, 1, 7)))  # listed last, due first
+        d = self.plan(runs)
+        self.assertEqual(d["urgent"].new_time, utc(2026, 1, 4, 6, 0))
+        times = sorted(x.new_time for x in d.values())
+        self.assertEqual(times[:5], [utc(2026, 1, 4, 6, 0), utc(2026, 1, 4, 6, 20), utc(2026, 1, 4, 6, 40),
+                                     utc(2026, 1, 4, 7, 0), utc(2026, 1, 4, 7, 20)])
+        self.assertEqual(times[5:], [utc(2026, 1, 11, 6, 0), utc(2026, 1, 11, 6, 20)])
+
+    def test_full_window_before_deadline_is_no_slot(self):
+        runs = [(f"r{n}", utc(2026, 1, 6, 15, 0), utc(2026, 1, 8)) for n in range(6)]
+        d = self.plan(runs)
+        self.assertEqual(sum(x.action == "reschedule" for x in d.values()), 5)
+        full = [x for x in d.values() if x.action == "no_slot"]
+        self.assertEqual(len(full), 1)
+        self.assertIn("taken by other maintenance", full[0].reason)
+
+    def test_pile_up_inside_window_is_spread(self):
+        at = utc(2026, 1, 4, 6, 0)
+        d = self.plan([("a", at, None), ("b", at, None), ("c", at + timedelta(minutes=5), None)])
+        self.assertEqual(d["a"].action, "keep")
+        self.assertTrue(d["b"].crowded and d["c"].crowded)
+        self.assertEqual({d["b"].new_time, d["c"].new_time}, {utc(2026, 1, 4, 6, 20), utc(2026, 1, 4, 6, 40)})
+
+    def test_spread_runs_stay_put_next_time(self):
+        runs = [(k, utc(2026, 1, 4, 6, m), None) for k, m in (("a", 0), ("b", 20), ("c", 40))]
+        self.assertEqual({x.action for x in self.plan(runs).values()}, {"keep"})
+
+    def test_start_after_cutoff_is_moved(self):
+        d = self.plan([("late", utc(2026, 1, 4, 7, 45), None)])
+        self.assertEqual(d["late"].new_time, utc(2026, 1, 4, 6, 0))
+        self.assertFalse(d["late"].crowded)
+
+    def test_crowded_run_too_soon_to_move_is_kept(self):
+        now = utc(2026, 1, 4, 5, 30)  # 30 minutes before the window
+        from window import Item, plan
+        at = utc(2026, 1, 4, 6, 0)
+        d = plan([Item("a", self.policy, at, None), Item("b", self.policy, at, None)], now,
+                 gap=GAP, end_buffer=BUFFER)
+        self.assertEqual({x.action for x in d.values()}, {"keep"})
+
+    def test_no_gap_matches_decide(self):
+        at = utc(2026, 1, 6, 15, 0)
+        d = self.plan([("a", at, None), ("b", at, None)], gap=timedelta(0), end_buffer=timedelta(0))
+        self.assertEqual(d["a"].new_time, d["b"].new_time)
+
+    def test_run_staggers_and_reports_crowded(self):
+        cfg = Config({"default": SUNDAY_UTC, "staggerMinutes": 20, "staggerEndBufferMinutes": 30})
+        runs = [mr("mrn-a", "dpg-a", "2026-01-04T06:00:00Z"), mr("mrn-b", "red-b", "2026-01-04T06:00:00Z"),
+                mr("mrn-c", "dpg-c", "2026-01-06T15:00:00Z")]
+        api = FakeAPI([dict(r) for r in runs])
+        self.assertEqual(run(api, cfg, self.now, mode="reschedule"), 0)
+        self.assertEqual(sorted(api.patched), [("mrn-b", utc(2026, 1, 4, 6, 20)), ("mrn-c", utc(2026, 1, 4, 6, 40))])
+
+        seen = []
+        notifier = type("N", (), {"handle": lambda self, o: seen.append((o.run["id"], o.status))})()
+        api = FakeAPI([dict(r) for r in runs])
+        run(api, cfg, self.now, mode="notify", notifier=notifier)
+        self.assertEqual(api.patched, [])
+        self.assertEqual(seen, [("mrn-a", "kept"), ("mrn-b", "crowded"), ("mrn-c", "outside_window")])
+
+
 class WindowEnvTests(unittest.TestCase):
     FILE = {"default": {"timezone": "America/New_York",
                         "windows": [{"days": ["sat"], "start": "02:00", "end": "05:00"}]},
@@ -334,6 +420,15 @@ class WindowEnvTests(unittest.TestCase):
     def test_bad_timezone(self):
         with self.assertRaisesRegex(ValueError, "unknown time zone 'Mars/Base'"):
             self.load(MAINTENANCE_WINDOW="sat 02:00-05:00", MAINTENANCE_TIMEZONE="Mars/Base")
+
+    def test_stagger_from_env(self):
+        cfg = self.load(STAGGER_MINUTES="20", STAGGER_END_BUFFER_MINUTES="30")
+        self.assertEqual((cfg.stagger, cfg.end_buffer), (timedelta(minutes=20), timedelta(minutes=30)))
+        self.assertEqual(self.load().stagger, timedelta(0))
+        with self.assertRaisesRegex(ValueError, "STAGGER_MINUTES must be a whole number"):
+            self.load(STAGGER_MINUTES="20m")
+        with self.assertRaisesRegex(ValueError, "can't be negative"):
+            self.load(STAGGER_MINUTES="-5")
 
     def test_describe_policy(self):
         from scheduler import describe_policy
