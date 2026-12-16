@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 DAY_NAMES = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
@@ -125,6 +125,7 @@ class Decision:
     action: str  # "keep" | "reschedule" | "no_slot"
     reason: str
     new_time: Optional[datetime] = None
+    crowded: bool = False  # inside the window, but too close to other maintenance
 
 
 def decide(
@@ -155,6 +156,104 @@ def decide(
     else:
         pick = slots[0]
     return Decision("reschedule", f"move to window opening {_fmt(pick)}", pick)
+
+
+@dataclass(frozen=True)
+class Item:
+    """One maintenance run to place. `key` is whatever the caller uses to find it again."""
+
+    key: str
+    policy: Policy
+    scheduled_at: datetime
+    deadline: Optional[datetime]
+
+
+def plan(
+    items: Sequence[Item],
+    now: datetime,
+    min_lead: timedelta = timedelta(hours=1),
+    horizon: timedelta = timedelta(days=60),
+    strategy: str = "earliest",
+    gap: timedelta = timedelta(0),
+    end_buffer: timedelta = timedelta(0),
+) -> Dict[str, Decision]:
+    """Decide where every run goes, keeping starts at least `gap` apart.
+
+    With no gap, each run is decided on its own, as `decide` does. With a gap,
+    start times are slots `gap` apart from each window's opening, and none
+    starts later than `end_buffer` before the window closes. Runs already at an
+    allowed time hold it, earliest first. Runs too close to one of those, or
+    outside the window, then take free slots, earliest deadline first.
+    """
+    if gap <= timedelta(0):
+        return {i.key: decide(i.policy, now, i.scheduled_at, i.deadline, min_lead, horizon, strategy)
+                for i in items}
+
+    taken: List[datetime] = []
+
+    def free(t: datetime) -> bool:
+        return all(abs(t - u) >= gap for u in taken)
+
+    decisions: Dict[str, Decision] = {}
+    waiting: List[Tuple[Item, bool]] = []  # (item, crowded)
+    earliest = now + min_lead
+    for i in sorted(items, key=lambda i: i.scheduled_at):
+        if not _allowed(i.policy, i.scheduled_at, end_buffer):
+            waiting.append((i, False))
+        elif free(i.scheduled_at) or i.scheduled_at < earliest:  # too soon to move anyway
+            taken.append(i.scheduled_at)
+            decisions[i.key] = Decision("keep", "already inside a maintenance window")
+        else:
+            waiting.append((i, True))
+
+    far = now + timedelta(days=36500)
+    for i, crowded in sorted(waiting, key=lambda w: (w[0].deadline or far, w[0].scheduled_at)):
+        latest = i.deadline if i.deadline else now + horizon
+        # Render requires scheduledAt to be strictly before pendingMaintenanceBy.
+        slots = [s for s in slot_times(i.policy, earliest, latest, gap, end_buffer) if earliest <= s < latest]
+        open_slots = [s for s in slots if free(s)]
+        if not open_slots:
+            why = f"before deadline {_fmt(i.deadline)}" if i.deadline else f"in the next {horizon.days} days"
+            if slots:
+                reason = f"every start time {why} is taken by other maintenance"
+            else:
+                reason = f"no window opens {why}"
+            taken.append(i.scheduled_at)  # it will run where it is
+            decisions[i.key] = Decision("no_slot", reason)
+            continue
+        if strategy == "nearest":
+            pick = min(open_slots, key=lambda s: abs(s - i.scheduled_at))
+        elif strategy == "latest":
+            pick = open_slots[-1]
+        else:
+            pick = open_slots[0]
+        taken.append(pick)
+        minutes = int(gap.total_seconds() // 60)
+        if crowded:
+            reason = f"less than {minutes} minutes from other maintenance"
+        else:
+            reason = f"move to {_fmt(pick)}"
+        decisions[i.key] = Decision("reschedule", reason, pick, crowded)
+    return decisions
+
+
+def slot_times(policy: Policy, start: datetime, end: datetime, gap: timedelta,
+               end_buffer: timedelta = timedelta(0)) -> List[datetime]:
+    """Start times `gap` apart from each window opening in [start, end], none
+    later than `end_buffer` before the window closes."""
+    found = []
+    for opens, closes in policy.occurrences(start, end):
+        t = opens
+        while t < closes and t <= closes - end_buffer:
+            if start <= t <= end:
+                found.append(t)
+            t += gap
+    return sorted(set(found))
+
+
+def _allowed(policy: Policy, t: datetime, end_buffer: timedelta) -> bool:
+    """Inside a window and not later than `end_buffer` before it closes."""
+    return any(o <= t < c and t <= c - end_buffer for o, c in policy.occurrences(t, t))
 
 
 def _parse_hhmm(value: str) -> time:
@@ -198,5 +297,5 @@ def human(t: Optional[datetime], tz: ZoneInfo) -> str:
     return text
 
 
-__all__: Iterable[str] = ["Window", "Policy", "Decision", "decide", "parse_ts", "fmt_ts", "human",
-                          "parse_windows"]
+__all__: Iterable[str] = ["Window", "Policy", "Decision", "Item", "decide", "plan", "slot_times", "parse_ts",
+                          "fmt_ts", "human", "parse_windows"]

@@ -287,5 +287,18 @@ class WithoutStateTests(unittest.TestCase):
         self.assertIn("for Key Value *<https://dashboard.render.com/r/red-1|cache&lt;&amp;&gt;>*", n.posts[0])
 
 
+class CrowdedMessageTests(unittest.TestCase):
+    def test_crowded_message(self):
+        from zoneinfo import ZoneInfo
+        from notify import Outcome, format_message
+        o = Outcome(mr("mrn-b", "dpg-b", "2026-01-04T06:00:00Z"), "crowded", utc(2026, 1, 4, 6, 0), ZoneInfo("UTC"),
+                    new_time=utc(2026, 1, 4, 6, 20), detail="less than 20 minutes from other maintenance")
+        msg = format_message(o)
+        self.assertIn("too close to other maintenance", msg["text"])
+        body = json.dumps(msg)
+        self.assertIn("Next free start time", body)
+        self.assertIn("Less than 20 minutes from other maintenance. Not changed", body)
+
+
 if __name__ == "__main__":
     unittest.main()

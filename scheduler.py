@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 from notify import Outcome, notifier_from_env
-from window import Policy, decide, fmt_ts, human, parse_ts, parse_windows
+from window import Item, Policy, fmt_ts, human, parse_ts, parse_windows, plan
 
 API_BASE = os.environ.get("RENDER_API_BASE", "https://api.render.com/v1")
 # How long to wait for Render to apply a reschedule before calling it failed.
@@ -38,6 +38,12 @@ class Config:
             raise ValueError(f"strategy must be earliest, nearest or latest, not {self.strategy!r}")
         self.min_lead = timedelta(minutes=int(raw.get("minLeadMinutes", 60)))
         self.horizon = timedelta(days=int(raw.get("horizonDays", 60)))
+        # Spread starts at least this far apart; 0 is off.
+        self.stagger = timedelta(minutes=int(raw.get("staggerMinutes", 0)))
+        # With stagger on, nothing starts later than this before the window closes.
+        self.end_buffer = timedelta(minutes=int(raw.get("staggerEndBufferMinutes", 0)))
+        if self.stagger < timedelta(0) or self.end_buffer < timedelta(0):
+            raise ValueError("staggerMinutes and staggerEndBufferMinutes can't be negative")
         if not self.default and not self.resources:
             raise ValueError("config needs a 'default' policy, a 'resources' map, or both")
 
@@ -75,6 +81,14 @@ def load_config(env=os.environ) -> Config:
         raw["default"] = {"timezone": tz or default.get("timezone", "UTC"), "windows": parse_windows(window)}
     elif tz and default:
         raw["default"] = {**default, "timezone": tz}
+    for var, key in (("STAGGER_MINUTES", "staggerMinutes"),
+                     ("STAGGER_END_BUFFER_MINUTES", "staggerEndBufferMinutes")):
+        value = env.get(var, "").strip()
+        if value:
+            try:
+                raw[key] = int(value)
+            except ValueError:
+                raise ValueError(f"{var} must be a whole number of minutes, not {value!r}") from None
     return Config(raw)
 
 
@@ -184,17 +198,22 @@ def run(api: RenderAPI, cfg: Config, now: datetime, mode: str = "notify", notifi
     if len(runs) < len(found):
         log.info("skipped %d on other resource types (only Postgres and Key Value are handled)",
                  len(found) - len(runs))
-    failures = 0
+    todo = []
     for mr in runs:
         rid, mid = mr.get("resourceId", "?"), mr.get("id", "?")
         policy = cfg.policy_for(rid)
         if policy is None:
             log.info("%s on %s: no policy for this resource, leaving it", mid, rid)
             continue
+        todo.append((mr, policy, parse_ts(mr["scheduledAt"]), parse_ts(mr.get("pendingMaintenanceBy"))))
+    items = [Item(str(n), p, at, by) for n, (_, p, at, by) in enumerate(todo)]
+    decisions = plan(items, now, cfg.min_lead, cfg.horizon, cfg.strategy, cfg.stagger, cfg.end_buffer)
+
+    failures = 0
+    for n, (mr, policy, scheduled_at, deadline) in enumerate(todo):
+        rid, mid = mr.get("resourceId", "?"), mr.get("id", "?")
         resource = api.describe_resource(rid)
-        scheduled_at = parse_ts(mr["scheduledAt"])
-        deadline = parse_ts(mr.get("pendingMaintenanceBy"))
-        d = decide(policy, now, scheduled_at, deadline, cfg.min_lead, cfg.horizon, cfg.strategy)
+        d = decisions[str(n)]
         outcome = Outcome(mr, "kept", scheduled_at, policy.tz, deadline=deadline, detail=d.reason,
                           resource=resource)
         head = (f"{mid}: {mr.get('type') or 'maintenance'} on {resource}, "
@@ -206,6 +225,11 @@ def run(api: RenderAPI, cfg: Config, now: datetime, mode: str = "notify", notifi
         elif d.action == "no_slot":
             outcome.status = "no_slot"
             log.warning("%s. %s; leaving it as is.", head, d.reason[:1].upper() + d.reason[1:])
+        elif mode == "notify" and d.crowded:
+            outcome.status, outcome.new_time = "crowded", d.new_time
+            log.warning("%s. Less than %d minutes from other maintenance; next free start is %s. "
+                        "Not changed (notify mode).", head, int(cfg.stagger.total_seconds() // 60),
+                        human(d.new_time, policy.tz))
         elif mode == "notify":
             outcome.status, outcome.new_time = "outside_window", d.new_time
             log.warning("%s. Outside the maintenance window; next window that fits is %s. "
@@ -261,6 +285,9 @@ def main() -> int:
         return 2
     if cfg.default:
         log.info("default window: %s", describe_policy(cfg.default))
+    if cfg.stagger:
+        log.info("stagger: starts at least %d minutes apart, none in the last %d minutes of a window",
+                 cfg.stagger.total_seconds() // 60, cfg.end_buffer.total_seconds() // 60)
     failures = run(RenderAPI(api_key), cfg, datetime.now(timezone.utc), mode, notifier)
     # A non-zero exit marks the cron run as failed in the Render dashboard.
     return 1 if failures else 0

@@ -40,7 +40,7 @@ REPEAT_MODES = ("every_run", "on_change")
 @dataclass
 class Outcome:
     run: dict
-    status: str  # kept | outside_window | rescheduled | failed | not_applied | no_slot
+    status: str  # kept | outside_window | crowded | rescheduled | failed | not_applied | no_slot
     scheduled_at: datetime
     tz: ZoneInfo
     new_time: Optional[datetime] = None
@@ -163,6 +163,7 @@ def _should_post(o: Outcome, previous: Optional[str]) -> bool:
 # status -> (emoji, headline, attachment color)
 STYLES = {
     "outside_window": (":warning:", "Maintenance outside your window", "#E8A317"),
+    "crowded": (":warning:", "Maintenance too close to other maintenance", "#E8A317"),
     "no_slot": (":warning:", "No maintenance window before the deadline", "#E8A317"),
     "rescheduled": (":white_check_mark:", "Maintenance moved into your window", "#2EB67D"),
     "failed": (":x:", "Could not reschedule maintenance", "#E01E5A"),
@@ -185,6 +186,8 @@ def format_message(o: Outcome, label: str = "Update") -> dict:
         fields.append(_field("Must happen before", _when(o.deadline, o.tz)))
     if o.status == "outside_window":
         fields.append(_field("Next window that fits", _when(o.new_time, o.tz)))
+    elif o.status == "crowded":
+        fields.append(_field("Next free start time", _when(o.new_time, o.tz)))
     elif o.status in ("rescheduled", "not_applied") and o.new_time:
         fields.append(_field("Moved to" if o.status == "rescheduled" else "Asked to move to",
                              _when(o.new_time, o.tz)))
@@ -202,6 +205,9 @@ def format_message(o: Outcome, label: str = "Update") -> dict:
 
 def _note(o: Outcome) -> str:
     detail = _esc(o.detail[:1].upper() + o.detail[1:]) if o.detail else ""
+    if o.status == "crowded":
+        return (f"{detail[:1].upper() + detail[1:]}. Not changed: the job is in notify mode. "
+                "Reschedule it in the Dashboard, or set `MODE` to `reschedule`.")
     if o.status == "outside_window":
         return ("Not changed: the job is in notify mode. Reschedule it in the Dashboard, "
                 "or set `MODE` to `reschedule`.")

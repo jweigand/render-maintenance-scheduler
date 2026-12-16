@@ -36,6 +36,7 @@ A warning in Slack looks like this. The resource name links to the resource in t
   4. [Check that it works](#4-check-that-it-works)
   5. [Turn on rescheduling (optional)](#5-turn-on-rescheduling-optional)
 - [Set your maintenance window](#set-your-maintenance-window)
+- [Spread out maintenance](#spread-out-maintenance)
 - [Configuration reference](#configuration-reference)
 - [Slack messages](#slack-messages)
 - [How it works](#how-it-works)
@@ -188,6 +189,23 @@ Maintenance is scheduled at the *start* of a window. The job doesn't know how lo
 
 `MAINTENANCE_WINDOW` and `MAINTENANCE_TIMEZONE` apply to every resource the API key can see. For more control, such as a different window for one database or skipping some resources, edit [maintenance.json](#maintenancejson) in your fork.
 
+## Spread out maintenance
+
+By default, every run the job moves goes to the start of the same window, so all your databases restart at once. To spread them out, set two variables on the Environment page:
+
+| Variable | Example | Meaning |
+| --- | --- | --- |
+| `STAGGER_MINUTES` | `20` | Start runs at least this many minutes apart. `0` or empty is off. |
+| `STAGGER_END_BUFFER_MINUTES` | `30` | Start nothing later than this many minutes before the window closes, so the last run can finish inside it. |
+
+With a window of `sun 06:00-08:00` and the example values, runs start at 06:00, 06:20, 06:40, 07:00 and 07:20. That is five runs per Sunday.
+
+- Runs with the earliest deadline get the earliest start times.
+- When a window is full, runs go to the next window that opens before their deadline. If there is none, the run stays at Render's time and the job warns that every start time before the deadline is taken. Reschedule those runs in the Dashboard.
+- Runs already inside the window keep their time if they are far enough from the others. A run less than `STAGGER_MINUTES` from another is moved to a free start time. In `notify` mode the job reports it instead.
+- A run inside the window but in the last `STAGGER_END_BUFFER_MINUTES` is moved earlier.
+- The gap counts across all resources the job handles, whatever window they use.
+
 ## Configuration reference
 
 ### Environment variables
@@ -206,6 +224,8 @@ Set these on the cron job's **Environment** page. The deploy form asks for the f
 | `REDIS_URL` | from the Blueprint | Key Value connection string, for Slack threads and `on_change`. |
 | `MAINTENANCE_CONFIG` | (empty) | The whole of `maintenance.json` as a JSON string. If set, the job uses it instead of the file. |
 | `MAINTENANCE_CONFIG_FILE` | `maintenance.json` | Path of the config file. |
+| `STAGGER_MINUTES` | `0` (off) | Start runs at least this many minutes apart. See [Spread out maintenance](#spread-out-maintenance). |
+| `STAGGER_END_BUFFER_MINUTES` | `0` | With `STAGGER_MINUTES` set, start nothing later than this many minutes before a window closes. |
 | `VERIFY_SECONDS` | `60` | In `reschedule` mode, how long to wait for Render to show the new time before reporting a failure. |
 
 ### Schedule
@@ -234,7 +254,9 @@ Checking less often means the job may see new maintenance hours after Render sch
   "ownerIds": ["tea-..."],
   "strategy": "earliest",
   "minLeadMinutes": 60,
-  "horizonDays": 60
+  "horizonDays": 60,
+  "staggerMinutes": 0,
+  "staggerEndBufferMinutes": 0
 }
 ```
 
@@ -250,6 +272,7 @@ Checking less often means the job may see new maintenance hours after Render sch
 | `strategy` | Which window to pick: `earliest` (the first that fits), `nearest` (closest to Render's original time) or `latest` (as late as the deadline allows). |
 | `minLeadMinutes` | Never schedule closer to now than this. Default 60. |
 | `horizonDays` | How far ahead to look when a run has no deadline. Default 60. |
+| `staggerMinutes` / `staggerEndBufferMinutes` | Same as `STAGGER_MINUTES` and `STAGGER_END_BUFFER_MINUTES`. The variables win when set. |
 
 If you deployed with the button, you can still use these options without forking: put the whole JSON in `MAINTENANCE_CONFIG`.
 
@@ -258,7 +281,8 @@ If you deployed with the button, you can still use these options without forking
 | Headline | Color | When |
 | --- | --- | --- |
 | :warning: Maintenance outside your window | Amber | `notify` mode: a run is outside your window. Shows the next window that fits. |
-| :warning: No maintenance window before the deadline | Amber | No window opens before the run's deadline, so it stays at Render's time. |
+| :warning: Maintenance too close to other maintenance | Amber | `notify` mode with `STAGGER_MINUTES` set: a run inside your window starts less than `STAGGER_MINUTES` from another. Shows the next free start time. |
+| :warning: No maintenance window before the deadline | Amber | No window opens before the run's deadline, or every start time before it is taken, so it stays at Render's time. |
 | :white_check_mark: Maintenance moved into your window | Green | `reschedule` mode: the run was moved and Render shows the new time. |
 | :x: Could not reschedule maintenance | Red | `reschedule` mode: Render rejected the change. The message includes Render's error. |
 | :x: Reschedule did not take effect | Red | `reschedule` mode: the new time didn't show up within `VERIFY_SECONDS`. |
@@ -292,7 +316,8 @@ Each time the cron job runs, it:
 3. Leaves the run alone if its scheduled time is already inside a window.
 4. Otherwise picks a window start at least `minLeadMinutes` from now and before the run's deadline (`pendingMaintenanceBy`). In `notify` mode it reports that time. In `reschedule` mode it moves the run there with `PATCH /v1/maintenance/{id}`, then polls the run until Render shows the new time.
 5. Warns, and leaves the run alone, if no window opens before the deadline.
-6. Posts the results to Slack, if Slack is set up. Results always go to the cron job's logs too.
+6. With `STAGGER_MINUTES` set, plans all runs together instead of one at a time, as described in [Spread out maintenance](#spread-out-maintenance).
+7. Posts the results to Slack, if Slack is set up. Results always go to the cron job's logs too.
 
 The job uses only the Python standard library, plus `tzdata` for time zones and `redis` for the Key Value instance.
 
